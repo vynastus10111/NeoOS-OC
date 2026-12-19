@@ -1,7 +1,7 @@
 -- NeoOS standalone updater for original OpenComputers
 -- Set this to YOUR public GitHub repository raw-files URL.
 -- Example: https://raw.githubusercontent.com/myname/NeoOS-OC/main
-local BASE_URL = "https://raw.githubusercontent.com/YOUR_USERNAME/NeoOS-OC/main"
+local BASE_URL = "https://raw.githubusercontent.com/vynastus10111/NeoOS-OC"
 local M={}
 local MAX_FILE=64*1024
 local MAX_MANIFEST=12*1024
