@@ -1,109 +1,133 @@
--- NeoOS standalone updater for original OpenComputers
--- Set this to YOUR public GitHub repository raw-files URL.
--- Example: https://raw.githubusercontent.com/myname/NeoOS-OC/main
-local BASE_URL = "https://raw.githubusercontent.com/vynastus10111/NeoOS-OC"
-local M={}
-local MAX_FILE=64*1024
-local MAX_MANIFEST=12*1024
-local MAX_FILES=40
+-- NeoOS-OC standalone automatic updater
+-- Repository: vynastus10111/NeoOS-OC
+-- Manifest URL is a FILE URL, not a folder URL.
+local MANIFEST_URL = "https://raw.githubusercontent.com/vynastus10111/NeoOS-OC/main/updates/manifest.txt"
+local M = {}
+local MAX_MANIFEST = 12000
+local MAX_FILE = 65536
+local MAX_FILES = 40
 
-local function fetch(url,limit)
-  local address=component.list("internet")()
-  if not address then return nil,"No Internet Card" end
-  if not component.invoke(address,"isHttpEnabled") then
-    return nil,"HTTP is disabled in OpenComputers config"
+local function fetch(url, limit)
+  local internet = component.list("internet")()
+  if not internet then return nil, "No Internet Card" end
+  local ok, enabled = pcall(component.invoke, internet, "isHttpEnabled")
+  if not ok or not enabled then return nil, "HTTP disabled" end
+
+  local reqOK, handle, reason = pcall(component.invoke, internet, "request", url)
+  if not reqOK or not handle then
+    return nil, tostring(reason or handle or "Request failed")
   end
-  local ok,handle=pcall(component.invoke,address,"request",url)
-  if not ok or not handle then return nil,"Cannot request update URL" end
-  local result={}
-  local size=0
-  local success,problem=pcall(function()
+
+  local parts, size = {}, 0
+  local success, err = pcall(function()
     handle:finishConnect()
-    local status=handle:response()
-    if status~=200 then error("HTTP "..tostring(status)) end
+    local status = handle:response()
+    if status ~= 200 then error("HTTP status " .. tostring(status)) end
     while true do
-      local chunk=handle:read(2048)
-      if not chunk then break end
-      size=size+#chunk
-      if size>limit then error("Update file too large") end
-      result[#result+1]=chunk
+      local chunk = handle:read(2048)
+      if chunk == nil then break end
+      if #chunk > 0 then
+        size = size + #chunk
+        if size > limit then error("Download exceeds size limit") end
+        parts[#parts + 1] = chunk
+      end
     end
   end)
   pcall(function() handle:close() end)
-  if not success then return nil,tostring(problem) end
-  return table.concat(result)
+  if not success then return nil, tostring(err) end
+  return table.concat(parts)
 end
 
-local function read(fs,path)
-  return fs.read(path)
+local function safePath(path)
+  if type(path) ~= "string" or path:find("..", 1, true) then return false end
+  if not path:match("^[%w_/%-]+%.lua$") then return false end
+  if path == "init.lua" or path == "system/updater.lua" then return false end
+  local folder = path:match("^([^/]+)/")
+  return folder == "apps" or folder == "gui" or
+         folder == "kernel" or folder == "system"
 end
-local function validPath(name)
-  if not name:match("^[%w_/%-]+%.lua$") or name:find("..",1,true) then return false end
-  if name=="init.lua" or name=="system/updater.lua" then return false end
-  local prefix=name:match("^([^/]+)/")
-  return prefix=="kernel" or prefix=="system" or prefix=="gui" or prefix=="apps"
-end
-local function save(fs,path,data)
-  return fs.write(path,data)
-end
-local function execute(fs)
-  if BASE_URL:find("YOUR_USERNAME",1,true) then
-    return "Updater not configured: edit system/updater.lua"
+
+local function doCheck(fs)
+  if not component.list("internet")() then
+    return "NeoOS: offline (no Internet Card)"
   end
-  if not BASE_URL:match("^https://raw%.githubusercontent%.com/[%w_.%-]+/[%w_.%-]+/[%w_./%-]+$") then
-    return "Invalid GitHub raw URL"
+
+  local manifest, err = fetch(MANIFEST_URL, MAX_MANIFEST)
+  if not manifest then
+    return "NeoOS update check failed: " .. tostring(err)
   end
-  local addr=component.list("internet")()
-  if not addr then return "Offline: no Internet Card" end
-  local manifest,err=fetch(BASE_URL.."/updates/manifest.txt",MAX_MANIFEST)
-  if not manifest then return "Update check failed: "..tostring(err) end
-  local lines={}
-  for line in (manifest.."\n"):gmatch("([^\r\n]*)[\r\n]") do
-    if line~="" then lines[#lines+1]=line end
+
+  -- Each nonempty line must be version=N or a relative Lua filename.
+  local lines = {}
+  for line in (manifest .. "\n"):gmatch("([^\r\n]*)[\r\n]") do
+    if line ~= "" then lines[#lines + 1] = line end
   end
-  local remote=tonumber((lines[1] or ""):match("^version=(%d+)$"))
-  if not remote or remote>999999 or remote<1 then return "Invalid update manifest" end
-  local current=tonumber(read(fs,"/neoos-version.txt")) or 4
-  if remote<=current then return "NeoOS up-to-date (build "..current..")" end
-  local names={}
-  local seen={}
-  for i=2,#lines do
-    local line=lines[i]
-    if not validPath(line) or seen[line] then return "Unsafe update manifest" end
-    if not read(fs,"/"..line) then return "Target file missing: "..line end
-    names[#names+1]=line;seen[line]=true
+  local remote = tonumber((lines[1] or ""):match("^version=(%d+)$"))
+  if not remote or remote < 1 or remote > 999999 or remote % 1 ~= 0 then
+    return "NeoOS: invalid update manifest"
   end
-  if #names<1 or #names>MAX_FILES then return "Invalid update file count" end
-  local staged={}
-  for _,name in ipairs(names) do
-    local data,downloadError=fetch(BASE_URL.."/"..name,MAX_FILE)
-    if not data then return "Update download failed: "..name.." ("..tostring(downloadError)..")" end
-    local compiled,compileError=load(data,"="..name,"t",{})
-    if not compiled then return "Update syntax error: "..name.." "..tostring(compileError) end
-    staged[name]=data
+  local current = tonumber(fs.read("/neoos-version.txt")) or 4
+  if remote <= current then
+    return "NeoOS: up to date (build " .. current .. ")"
   end
-  -- Download everything before changing any installed program files.
-  local originals={}
-  for _,name in ipairs(names) do originals[name]=read(fs,"/"..name) end
-  local changed={}
-  for _,name in ipairs(names) do
-    local ok,reason=save(fs,"/"..name,staged[name])
-    if not ok then
-      for i=#changed,1,-1 do
-        local p=changed[i]
-        if originals[p] then save(fs,"/"..p,originals[p]) end
-      end
-      return "Install failed: "..name.." ("..tostring(reason)..")"
+
+  local files, seen = {}, {}
+  for i = 2, #lines do
+    local name = lines[i]
+    if not safePath(name) or seen[name] then
+      return "NeoOS: unsafe filename in manifest"
     end
-    changed[#changed+1]=name
+    if not fs.read("/" .. name) then
+      return "NeoOS: target file missing: " .. name
+    end
+    seen[name] = true
+    files[#files + 1] = name
   end
-  local ok,reason=save(fs,"/neoos-version.txt",tostring(remote))
-  if not ok then return "Files updated, version marker failed: "..tostring(reason) end
-  return "Updated to build "..remote..". Reboot to activate."
+  if #files < 1 or #files > MAX_FILES then
+    return "NeoOS: invalid number of update files"
+  end
+
+  -- Convert the direct manifest FILE URL to the repository root for file downloads.
+  local root = MANIFEST_URL:match("^(.*)/updates/manifest%.txt$")
+  if not root then return "NeoOS: invalid manifest URL" end
+
+  -- Stage and syntax-check ALL files before writing any of them.
+  local staged, old = {}, {}
+  for _, name in ipairs(files) do
+    local code, why = fetch(root .. "/" .. name, MAX_FILE)
+    if not code then return "NeoOS download failed: " .. name .. ": " .. tostring(why) end
+    local fn, syntax = load(code, "=" .. name, "t", {})
+    if not fn then return "NeoOS syntax error: " .. name .. ": " .. tostring(syntax) end
+    staged[name] = code
+    old[name] = fs.read("/" .. name)
+  end
+
+  local changed = {}
+  for _, name in ipairs(files) do
+    local result, why = fs.write("/" .. name, staged[name])
+    if not result then
+      -- Best-effort restore on failed write.
+      if old[name] then fs.write("/" .. name, old[name]) end
+      for i = #changed, 1, -1 do
+        local previous = changed[i]
+        fs.write("/" .. previous, old[previous])
+      end
+      return "NeoOS install failed: " .. name .. ": " .. tostring(why)
+    end
+    changed[#changed + 1] = name
+  end
+
+  local wrote, why = fs.write("/neoos-version.txt", tostring(remote))
+  if not wrote then
+    return "NeoOS files updated; version save failed: " .. tostring(why)
+  end
+  return "NeoOS updated to build " .. remote .. ". Reboot to apply."
 end
+
 function M.check(fs)
-  local ok,result=pcall(execute,fs)
-  if not ok then return "Updater error: "..tostring(result) end
-  return result
+  local ok, message = pcall(doCheck, fs)
+  if not ok then return "NeoOS updater error: " .. tostring(message) end
+  return message
 end
+
 return M
